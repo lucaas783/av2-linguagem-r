@@ -1,0 +1,372 @@
+﻿---
+title: null
+output:
+  html_document:
+    theme: "flatly"
+    code_folding: hide
+runtime: shiny
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+
+# Reutiliza o código do repositório: leitura/limpeza, tema e as 15 funções de gráfico
+source("R/funcoes.R")
+verificar_pacotes(c(pacotes_necessarios, "shiny", "DT", "leaflet"))
+
+# Identidade visual verde-claro do dashboard (também usada na série e no mapa)
+cores$laranja       <- "#3F8F6B"
+cores$laranja_claro <- "#A8D5BA"
+
+dados <- carregar_dados("data/eventos.csv")
+ev    <- dados$eventos  # um registro por evento (id distinto)
+vi    <- dados$vitimas  # uma linha por vítima (situação preenchida)
+
+anos      <- sort(unique(ev$ano))
+bairros   <- sort(unique(ev$bairro))
+motivos   <- sort(unique(ev$motivo[!is.na(ev$motivo)]))
+idade_max <- ceiling(max(vi$idade, na.rm = TRUE))
+
+# Formatação brasileira: ponto de milhar, vírgula decimal
+nf <- function(x, d = 0) {
+  if (length(x) == 0 || is.na(x)) return("—")
+  formatC(x, format = "f", digits = d, big.mark = ".", decimal.mark = ",")
+}
+pct <- function(x) {
+  if (length(x) == 0 || is.na(x)) return("—")
+  paste0(formatC(100 * x, format = "f", digits = 1, decimal.mark = ","), "%")
+}
+
+# Anos padrão da comparação (os dois últimos anos com dados)
+ano_ref <- if (length(anos) >= 2) tail(anos, 2) else rep(anos[1], 2)
+```
+
+```{r app}
+shiny::shinyApp(
+  ui = shiny::tags$div(class = "vigia-ui",
+    shiny::tags$head(shiny::tags$style(shiny::HTML("
+      body, .vigia-ui { font-family:'Segoe UI', Arial, sans-serif; color:#0F1B2D; background:#F7FBF8; }
+      .vigia-topo { border-left:6px solid #8FC9A8; padding:4px 0 4px 16px; margin:4px 0 20px; }
+      .vigia-topo h1 { margin:0; font-weight:800; letter-spacing:.02em; font-size:30px; }
+      .vigia-topo h1 span { color:#3F8F6B; }
+      .vigia-topo p { margin:6px 0 0; color:#4B5563; font-size:14px; }
+      .nota { font-size:12px; color:#4B5563; margin-top:8px; }
+      .cards { display:flex; flex-wrap:wrap; gap:10px; margin:10px 0 18px; }
+      .card-resumo { flex:1 1 118px; background:#fff; border:1px solid #DDEBE1;
+                     border-left:4px solid #8FC9A8; border-radius:8px; padding:10px 13px; }
+      .card-resumo .valor { font-size:24px; font-weight:700; color:#347755; line-height:1.15; }
+      .card-resumo .rotulo { font-size:11px; color:#4B5563; text-transform:uppercase; letter-spacing:.04em; }
+      .well-vigia { background:#F1F8F3; border:1px solid #DDEBE1; border-radius:8px; padding:14px 16px; }
+      .caption-grafico { font-size:13px; color:#4B5563; margin:-4px 0 14px; }
+      .viz-seletor { max-width:420px; margin:0 0 16px; }
+      .viz-painel { background:#fff; border:1px solid #E5EEE8; border-radius:8px; padding:16px; }
+      h2, h3, h4 { font-weight:700; }
+    "))),
+
+    shiny::tags$div(class = "vigia-topo",
+    shiny::tags$h1("VIGIA", shiny::tags$span("REC")),
+    shiny::tags$p("Eventos de violência e vítimas no Recife — filtros reativos, ",
+                  "gráficos ggplot2 + plotly, mapa leaflet e tabela DT.")
+  ),
+
+    shiny::fluidRow(
+
+    # ---------------------------------------------------------------- filtros
+    shiny::column(width = 3,
+      shiny::tags$div(class = "well-vigia",
+        shiny::tags$h4("Filtros"),
+        shiny::sliderInput("anos", "Período (ano)",
+                           min = min(anos), max = max(anos),
+                           value = range(anos), step = 1, sep = ""),
+        shiny::selectizeInput("bairros", "Bairro", choices = bairros, multiple = TRUE,
+                              options = list(placeholder = "Todos")),
+        shiny::selectizeInput("motivos", "Motivo principal", choices = motivos, multiple = TRUE,
+                              options = list(placeholder = "Todos")),
+        shiny::radioButtons("situacao", "Situação da vítima",
+                            choices = c("Todas", "Morto", "Ferido"), inline = TRUE),
+        shiny::sliderInput("idade", "Faixa de idade", min = 0, max = idade_max,
+                           value = c(0, idade_max), step = 1),
+        shiny::checkboxInput("incluir_na", "Incluir vítimas sem idade informada", TRUE),
+        shiny::hr(),
+        shiny::tags$h4("Comparação entre anos"),
+        shiny::selectInput("ano_a", "Ano 1", choices = anos, selected = ano_ref[1]),
+        shiny::selectInput("ano_b", "Ano 2", choices = anos, selected = ano_ref[2]),
+        shiny::tags$p(class = "nota",
+          "Situação e idade filtram os gráficos de vítimas. Ano, bairro e motivo valem ",
+          "também nos gráficos de eventos (hora, motivo, ação policial e mapa).")
+      )
+    ),
+
+    # --------------------------------------------------------- painel principal
+    shiny::column(width = 9,
+      shiny::tags$h4("Resumo dos dados filtrados"),
+      shiny::uiOutput("kpis"),
+      shiny::selectInput(
+        "visualizacao", "Visualização",
+        choices = c(
+          "Série no tempo" = "serie",
+          "Bairros" = "bairros",
+          "Idade" = "idade",
+          "Gênero e raça" = "genero_raca",
+          "Hora, motivo e ação policial" = "hora_motivo",
+          "Mapa" = "mapa",
+          "Tabela" = "tabela"
+        ),
+        selected = "serie",
+        width = "100%"
+      ),
+      shiny::div(class = "viz-painel", shiny::uiOutput("painel_visualizacao"))
+    )
+    )
+  ),
+  server = function(input, output, session) {
+  # ------------------------------------------------------------- filtragens
+  # Uma para vítimas (aceita situação e idade) e outra para eventos
+  # (só ano, bairro e motivo — situação/idade não existem no nível do evento).
+  v_filtrado <- reactive({
+    v <- vi %>% dplyr::filter(ano >= input$anos[1], ano <= input$anos[2])
+    if (length(input$bairros)) v <- v %>% dplyr::filter(bairro %in% input$bairros)
+    if (length(input$motivos)) v <- v %>% dplyr::filter(motivo %in% input$motivos)
+    if (input$situacao != "Todas") v <- v %>% dplyr::filter(situacao == input$situacao)
+    v %>% dplyr::filter(
+      (!is.na(idade) & idade >= input$idade[1] & idade <= input$idade[2]) |
+        (is.na(idade) & isTRUE(input$incluir_na))
+    )
+  })
+
+  e_filtrado <- reactive({
+    e <- ev %>% dplyr::filter(ano >= input$anos[1], ano <= input$anos[2])
+    if (length(input$bairros)) e <- e %>% dplyr::filter(bairro %in% input$bairros)
+    if (length(input$motivos)) e <- e %>% dplyr::filter(motivo %in% input$motivos)
+    e
+  })
+
+  # Só cria e mostra a visualização selecionada. O seletor começa na série temporal.
+  output$painel_visualizacao <- renderUI({
+    titulo <- switch(input$visualizacao,
+      serie = "Série no tempo",
+      bairros = "Bairros",
+      idade = "Idade",
+      genero_raca = "Gênero e raça",
+      hora_motivo = "Hora, motivo e ação policial",
+      mapa = "Mapa",
+      tabela = "Tabela"
+    )
+    painel <- switch(input$visualizacao,
+      serie = shiny::tagList(
+        shiny::tags$p(class = "caption-grafico",
+          "Evolução mensal de vítimas; a linha forte mostra a média móvel de seis meses."),
+        plotly::plotlyOutput("p_serie", height = "400px"),
+        shiny::tags$br(),
+        plotly::plotlyOutput("p_ano_ano", height = "760px")
+      ),
+      bairros = shiny::tagList(
+        shiny::tags$p(class = "caption-grafico",
+          "Barras ordenadas para comparar bairros, heatmap por ano e comparação entre dois anos."),
+        plotly::plotlyOutput("p_bairros", height = "440px"),
+        shiny::tags$br(),
+        plotly::plotlyOutput("p_heatmap", height = "470px"),
+        shiny::tags$br(),
+        plotly::plotlyOutput("p_dispersao", height = "430px")
+      ),
+      idade = shiny::tagList(
+        shiny::tags$p(class = "caption-grafico",
+          "Histograma para observar a distribuição, boxplot por situação e pirâmide etária."),
+        plotly::plotlyOutput("p_hist", height = "400px"),
+        shiny::tags$br(),
+        plotly::plotlyOutput("p_box", height = "400px"),
+        shiny::tags$br(),
+        plotly::plotlyOutput("p_piramide", height = "430px")
+      ),
+      genero_raca = shiny::tagList(
+        shiny::tags$p(class = "caption-grafico",
+          "Comparação do perfil das vítimas por gênero e raça/cor."),
+        plotly::plotlyOutput("p_genero", height = "330px"),
+        shiny::tags$br(),
+        plotly::plotlyOutput("p_raca", height = "380px")
+      ),
+      hora_motivo = shiny::tagList(
+        shiny::tags$p(class = "caption-grafico",
+          "Distribuição por horário, motivo principal e registros com ação policial."),
+        plotly::plotlyOutput("p_hora", height = "470px"),
+        shiny::tags$br(),
+        plotly::plotlyOutput("p_motivos", height = "400px"),
+        shiny::tags$br(),
+        plotly::plotlyOutput("p_acao", height = "360px")
+      ),
+      mapa = shiny::tagList(
+        shiny::tags$p(class = "caption-grafico",
+          "Localização dos eventos; os pontos se agrupam quando há muitos."),
+        leaflet::leafletOutput("mapa", height = "520px")
+      ),
+      tabela = shiny::tagList(
+        shiny::tags$p(class = "caption-grafico",
+          "Consulte registros individuais e filtre as colunas da tabela."),
+        DT::DTOutput("tabela")
+      )
+    )
+    shiny::tagList(shiny::tags$h4(titulo), painel)
+  })
+
+  # ------------------------------------------------------------------- KPIs
+  output$kpis <- renderUI({
+    v   <- v_filtrado()
+    ida <- v$idade[!is.na(v$idade)]
+    mortos <- sum(v$situacao == "Morto", na.rm = TRUE)
+    cartao <- function(rotulo, valor) {
+      shiny::div(class = "card-resumo",
+                 shiny::div(class = "valor", valor),
+                 shiny::div(class = "rotulo", rotulo))
+    }
+    shiny::div(class = "cards",
+      cartao("Vítimas",       nf(nrow(v))),
+      cartao("Eventos",       nf(dplyr::n_distinct(v$id))),
+      cartao("Mortos",        paste0(nf(mortos), " (", pct(mortos / max(nrow(v), 1)), ")")),
+      cartao("Idade média",   if (length(ida)) nf(mean(ida), 1) else "—"),
+      cartao("Idade mediana", if (length(ida)) nf(stats::median(ida)) else "—"),
+      cartao("Idade máxima",  if (length(ida)) nf(max(ida)) else "—"))
+  })
+
+  # --------------------------------------------------------- 1. série temporal
+  output$p_serie <- renderPlotly({
+    v <- v_filtrado()
+    validate(need(nrow(v) > 0, "Nenhum registro com esses filtros."))
+    plotly_ajustado(g_serie_mensal(v, "vítimas"), "top center")
+  })
+
+  output$p_ano_ano <- renderPlotly({
+    v <- v_filtrado()
+    validate(need(nrow(v) > 0, "Nenhum registro com esses filtros."))
+    validate(need(dplyr::n_distinct(v$ano) >= 2,
+                  "Selecione dois ou mais anos para comparar ano a ano."))
+    plotly_ajustado(g_ano_a_ano(v, "vítimas"), NULL)
+  })
+
+  # -------------------------------------------------------------- 2. bairros
+  output$p_bairros <- renderPlotly({
+    v <- v_filtrado()
+    validate(need(nrow(v) > 0, "Nenhum registro com esses filtros."))
+    plotly_ajustado(g_top_bairros(v, 12, "vítimas"), "middle right")
+  })
+
+  output$p_heatmap <- renderPlotly({
+    e <- e_filtrado()
+    validate(need(nrow(e) > 0, "Nenhum registro com esses filtros."))
+    plotly_ajustado(g_heatmap_bairro_ano(e, 12, "eventos"), "middle center")
+  })
+
+  output$p_dispersao <- renderPlotly({
+    e <- e_filtrado()
+    validate(need(nrow(e) > 0, "Nenhum registro com esses filtros."))
+    validate(need(input$ano_a != input$ano_b, "Escolha dois anos diferentes na coluna esquerda."))
+    plotly_ajustado(
+      g_dispersao_bairros(e, as.integer(input$ano_a), as.integer(input$ano_b), "eventos"),
+      "top center"
+    )
+  })
+
+  # --------------------------------------------------------------- 3. idade
+  output$p_hist <- renderPlotly({
+    v <- v_filtrado()
+    validate(need(sum(!is.na(v$idade)) > 0,
+                  "Nenhuma vítima com idade informada nesses filtros."))
+    plotly_ajustado(g_hist_idade(v), "middle right")
+  })
+
+  output$p_box <- renderPlotly({
+    v <- v_filtrado()
+    validate(need(sum(!is.na(v$idade)) > 0,
+                  "Nenhuma vítima com idade informada nesses filtros."))
+    plotly_ajustado(g_box_idade(v), "middle right")
+  })
+
+  output$p_piramide <- renderPlotly({
+    v <- v_filtrado()
+    n <- v %>% dplyr::filter(!is.na(idade), genero %in% c("Homem cis", "Mulher cis"))
+    validate(need(nrow(n) > 0,
+                  "Sem vítimas Homem/Mulher cis com idade informada nesses filtros."))
+    p <- plotly_ajustado(g_piramide(v), c("middle left", "middle right"))
+    plotly::layout(
+      p,
+      legend = list(y = -0.34),
+      margin = list(t = 105, r = 75, b = 155, l = 75)
+    )
+  })
+
+  # ------------------------------------------------------- 4. gênero e raça
+  output$p_genero <- renderPlotly({
+    v <- v_filtrado()
+    validate(need(sum(!is.na(v$genero)) > 0, "Nenhum registro com gênero informado."))
+    plotly_ajustado(g_genero(v), "middle right")
+  })
+
+  output$p_raca <- renderPlotly({
+    v <- v_filtrado()
+    validate(need(sum(!is.na(v$raca)) > 0, "Nenhum registro com raça/cor informada."))
+    # Barras horizontais: texto alinhado ao centro da categoria e à direita do fim da barra.
+    plotly_ajustado(g_raca(v), "middle right")
+  })
+
+  # ------------------------------------------- 5. hora, motivo e ação policial
+  output$p_hora <- renderPlotly({
+    e <- e_filtrado()
+    validate(need(sum(!is.na(e$hora)) > 0, "Nenhum evento com horário informado nesses filtros."))
+    plotly_ajustado(g_piramide_hora(e, "eventos"), c("middle left", "middle right"))
+  })
+
+  output$p_motivos <- renderPlotly({
+    e <- e_filtrado()
+    validate(need(sum(!is.na(e$motivo)) > 0, "Nenhum motivo informado nesses filtros."))
+    plotly_ajustado(g_motivos(e, 8), "middle right")
+  })
+
+  output$p_acao <- renderPlotly({
+    e <- e_filtrado()
+    validate(need(nrow(e) > 0, "Nenhum registro com esses filtros."))
+    plotly_ajustado(g_acao_policial(e), "top center")
+  })
+
+  # -------------------------------------------------------------- 6. mapa
+  output$mapa <- leaflet::renderLeaflet({
+    e <- e_filtrado() %>%
+      dplyr::filter(!is.na(latitude), !is.na(longitude),
+                    latitude != 0, longitude != 0)
+    validate(need(nrow(e) > 0, "Nenhum evento com coordenada para esses filtros."))
+    leaflet::leaflet(data = e) %>%
+      leaflet::addTiles() %>%
+      leaflet::addCircleMarkers(
+        lng = ~longitude, lat = ~latitude,
+        radius = 4, stroke = FALSE, fillOpacity = 0.65,
+        color = cores$laranja,
+        clusterOptions = leaflet::markerClusterOptions(),
+        popup = ~paste0("<b>", bairro, "</b><br>",
+                        format(data_evento, "%d/%m/%Y"), "<br>",
+                        motivo)
+      )
+  })
+
+  # ----------------------------------------------------------- 7. tabela
+  output$tabela <- DT::renderDT({
+    v <- v_filtrado()
+    validate(need(nrow(v) > 0, "Nenhum registro com esses filtros."))
+    v %>%
+      dplyr::arrange(dplyr::desc(data_evento)) %>%
+      dplyr::transmute(
+        `Data`         = format(data_evento, "%d/%m/%Y"),
+        `Bairro`       = bairro,
+        `Motivo`       = motivo,
+        `Situação`     = situacao,
+        `Gênero`       = genero,
+        `Idade`        = idade,
+        `Faixa etária` = as.character(faixa_etaria),
+        `Raça/cor`     = raca,
+        `Local`        = place
+      ) %>%
+      DT::datatable(rownames = FALSE,
+                    options = list(pageLength = 10, scrollX = TRUE),
+                    filter = "top")
+  })
+  },
+  options = list(height = 1200)
+)
+```
